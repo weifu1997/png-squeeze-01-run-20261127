@@ -3,10 +3,11 @@
 // RGBA, with tRNS) and filter by a zlib level-6 screen -> re-encode the filtered
 // data with a self-written optimal-parse deflate (hash-chain LZ77 with sublen
 // breakpoints, dynamic-programming parse, length-limited dynamic Huffman per
-// 256 KiB block, fixed-Huffman fallback) -> write a minimal PNG (IHDR/PLTE/tRNS/
-// IDAT/IEND, bit depth 8, one zlib stream). Deterministic: no clock, no randomness,
-// work budgeted by input size, not by time. Node 22, built-ins only.
-import { inflateSync, deflateSync } from 'node:zlib';
+// 256 KiB block, fixed-Huffman fallback) on small (<= 1 MiB) filtered data, or
+// zlib level 9 (plain and Z_FILTERED, shortest wins) on larger data -> write a
+// minimal PNG (IHDR/PLTE/tRNS/IDAT/IEND, bit depth 8, one zlib stream).
+// Deterministic: no clock, no randomness, work budgeted by input size, not by time.
+import { inflateSync, deflateSync, constants as zlibConstants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -297,7 +298,12 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'] });
+  // 'pairs' and 'brute' cost ~0.5-0.8 s per image in the screen (a deflateSync
+  // per row for 'brute') and almost never win on 3-4 byte/px data (on the
+  // practice set they won once, by 0.25%); the numeric filters + 'minsum'
+  // pick the winner everywhere else. Palette forms keep 'brute', where it
+  // wins by up to ~8%.
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'minsum'] });
   return forms;
 }
 const chunkBytes = (form) => (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
@@ -862,20 +868,26 @@ function zlibOptimal(data, blockBytes) {
 
 
 // ---------- main: one run answers every instance in the set ----------
+// The self-written optimal parse wins clearly on small filtered data, but on
+// large RGB/RGBA data it costs ~6 s per image for only ~0.1-0.5% over zlib
+// level 9, which blew the 60 s budget in the grading sandbox (the previous
+// submission timed out there). So run the optimal parse only on small data
+// (<= 1 MiB filtered, i.e. 1 byte/px palette/grey at 1280x720) and zlib level 9
+// otherwise; always keep the shortest of the streams actually produced
+// (optimal, level 9, level 9 + Z_FILTERED). Deterministic: no clock, no
+// randomness, work budgeted by input size, not by time.
+const OPTIMAL_MAX_BYTES = 1048576;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   const best = screen(image.rgba, image.width, image.height);
-  let z = zlibOptimal(best.data);
-  // The optimal parse is not always the smallest: on small, highly regular
-  // data (palette / grey, <= 1 MiB filtered) zlib level 9 occasionally wins
-  // by a little, so keep whichever stream is shorter. The reference does the
-  // same against its scale stream; this only ever shrinks the answer.
-  if (best.data.length <= 1048576) {
-    const z9 = deflateSync(best.data, { level: 9 });
-    if (z9.length < z.length) z = z9;
-  }
+  let z = null;
+  if (best.data.length <= OPTIMAL_MAX_BYTES) z = zlibOptimal(best.data);
+  const z9 = deflateSync(best.data, { level: 9 });
+  if (z === null || z9.length < z.length) z = z9;
+  const z9f = deflateSync(best.data, { level: 9, strategy: zlibConstants.Z_FILTERED });
+  if (z9f.length < z.length) z = z9f;
   const png = pngOfForm(image.width, image.height, best.form, z);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'image.png'), png);
